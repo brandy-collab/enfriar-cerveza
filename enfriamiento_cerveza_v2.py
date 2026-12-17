@@ -82,6 +82,8 @@ def parametros_por_defecto():
 
         # Condiciones
         T0=25.0, T_frigo=4.0, T_obj=6.0,
+        T_cong=-2.0,       # punto de congelación de la cerveza [°C]
+                           #  (≈ -2 °C para 4-6 % vol; más alcohol -> más bajo)
         apoyo="rejilla",   # 'rejilla' | 'estante'
         h_contacto=15.0,   # [W/m2K] si apoyo = 'estante'
 
@@ -288,7 +290,13 @@ def simular(p, fotos_min=(10, 30, 60, 120)):
     zona = np.where(~lat, 0, np.where(b.b_z <= p["H_cuerpo"], 1, 2))  # fondo|cuerpo|hombro+cuello+boca
     E_zona = np.zeros(3)
 
-    hist = {k: [] for k in ["t", "T_media", "T_max", "T_centro", "T_aire",
+    RR, ZZ = np.meshgrid(b.rc, b.zc)
+    r_act, z_act = RR[b.activa], ZZ[b.activa]
+    id_liq = np.nonzero(liq)[0]
+    congelador = p["T_frigo"] < p["T_cong"]
+    cong = None          # datos del inicio de la congelación
+
+    hist = {k: [] for k in ["t", "T_media", "T_max", "T_min", "T_centro", "T_aire",
                             "T_sup", "h_conv", "h_rad", "Q"]}
     fotos, pend = {}, sorted(fotos_min)
     Ts_lat, Ts_fon = p["T0"], p["T0"]
@@ -317,6 +325,8 @@ def simular(p, fotos_min=(10, 30, 60, 120)):
         hist["t"].append(t)
         hist["T_media"].append(np.average(T[liq], weights=Vact[liq]))
         hist["T_max"].append(T[liq].max())
+        k_min = id_liq[np.argmin(T[id_liq])]
+        hist["T_min"].append(T[k_min])
         hist["T_centro"].append(T[id_centro])
         hist["T_aire"].append(np.average(T[air], weights=Vact[air]))
         hist["T_sup"].append(Ts_lat)
@@ -326,18 +336,43 @@ def simular(p, fotos_min=(10, 30, 60, 120)):
             Tg = np.full(b.mat.shape, np.nan); Tg[b.activa] = T
             fotos[pend.pop(0)] = Tg
 
-        T = lu.solve(b.C / dt * T + Gb * Ti)
-        t += dt; paso += 1
-        if hist["T_media"][-1] < p["T_obj"] - p.get("margen_parada", 0.5):
+        # congelador: se para en cuanto el primer punto de la cerveza llega a
+        # T_cong (a partir de ahí haría falta un modelo con cambio de fase)
+        if congelador and hist["T_min"][-1] <= p["T_cong"]:
+            Tm = hist["T_min"]
+            t_c = (t if len(Tm) < 2 else
+                   t - dt + dt * (p["T_cong"] - Tm[-2]) / (Tm[-1] - Tm[-2]))
+            Tg = np.full(b.mat.shape, np.nan); Tg[b.activa] = T
+            cong = dict(t=t_c, r=r_act[k_min], z=z_act[k_min],
+                        zona=zona_de(z_act[k_min], r_act[k_min], p),
+                        T_media=hist["T_media"][-1], campo=Tg)
             break
 
-    return b, {k: np.array(v) for k, v in hist.items()}, fotos, E_zona
+        T = lu.solve(b.C / dt * T + Gb * Ti)
+        t += dt; paso += 1
+        if not congelador and hist["T_media"][-1] < p["T_obj"] - p.get("margen_parada", 0.5):
+            break
+
+    return b, {k: np.array(v) for k, v in hist.items()}, fotos, E_zona, cong
 
 
-def modelo_concentrado(p, b, t_fin):
+def zona_de(z, r, p):
+    """Descripción de la zona de la botella en la que está el punto (r, z)."""
+    if z > p["H_cuerpo"] + p["H_hombro"]:
+        return "cuello"
+    if z > p["H_cuerpo"]:
+        return "hombro"
+    if z < p["e_fondo"] + 0.01:
+        return "esquina del fondo" if r > 0.5 * R_int(z, p) else "fondo"
+    return "pared lateral del cuerpo"
+
+
+def modelo_concentrado(p, b, t_fin, T_parada=None):
+    """Temperatura uniforme (mezcla perfecta). Integra hasta t_fin o, si se da
+    T_parada, hasta bajar de esa temperatura (lo que ocurra antes)."""
     C, Ti, dt = b.C.sum(), p["T_frigo"], p["dt"]
     T, t, ts, Ts = p["T0"], 0.0, [], []
-    while t <= t_fin:
+    while t <= t_fin and (T_parada is None or T > T_parada - 0.2):
         hl = h_vertical(T, Ti, p["H_tot"]) + h_rad(T, Ti, p["emis"])
         hf = (h_fondo(T, Ti, 2 * p["R_cuerpo"]) + h_rad(T, Ti, p["emis"])
               if p["apoyo"] == "rejilla" else p["h_contacto"])
@@ -427,16 +462,20 @@ def main():
     ap.add_argument("--T0", type=float, default=p["T0"])
     ap.add_argument("--Tfrigo", type=float, default=p["T_frigo"])
     ap.add_argument("--Tobj", type=float, default=p["T_obj"])
+    ap.add_argument("--Tcong", type=float, default=p["T_cong"])
     ap.add_argument("--apoyo", choices=["rejilla", "estante"], default=p["apoyo"])
     ap.add_argument("--factor_k", type=float, default=p["factor_k"])
     ap.add_argument("--factor_aire", type=float, default=p["factor_aire"])
     ap.add_argument("--no_mostrar", action="store_true")
     a = ap.parse_args()
-    p.update(T0=a.T0, T_frigo=a.Tfrigo, T_obj=a.Tobj, apoyo=a.apoyo,
+    p.update(T0=a.T0, T_frigo=a.Tfrigo, T_obj=a.Tobj, T_cong=a.Tcong, apoyo=a.apoyo,
              factor_k=a.factor_k, factor_aire=a.factor_aire)
 
-    b, hist, fotos, E = simular(p)
-    tl, Tl = modelo_concentrado(p, b, hist["t"][-1])
+    b, hist, fotos, E, cong = simular(p)
+    if p["T_frigo"] < p["T_cong"]:
+        tl, Tl = modelo_concentrado(p, b, p["t_max"], T_parada=p["T_cong"])
+    else:
+        tl, Tl = modelo_concentrado(p, b, hist["t"][-1])
 
     Vliq_d = b.V[b.mat == LIQ].sum()
     Vair_d = b.V[b.mat == AIRE].sum()
@@ -458,6 +497,16 @@ def main():
     print(f"  media de la cerveza (FV) ....... {hms(t_med)}")
     print(f"  punto más caliente (FV) ........ {hms(tiempo_hasta(hist['t'], hist['T_max'], p['T_obj']))}")
     print(f"  modelo concentrado ............. {hms(tiempo_hasta(tl, Tl, p['T_obj']))}")
+    if p["T_frigo"] < p["T_cong"]:
+        print(f"\nCongelador: la cerveza empieza a congelarse ({p['T_cong']:.1f} °C)")
+        if cong:
+            print(f"  primer punto (FV) .............. {hms(cong['t'])}  en {cong['zona']} "
+                  f"(r = {cong['r']*100:.1f} cm, z = {cong['z']*100:.1f} cm); "
+                  f"media en ese instante {cong['T_media']:.1f} °C")
+        else:
+            print("  no se alcanza en el tiempo simulado")
+        print(f"  media a {p['T_cong']:.1f} °C (concentrado) .. "
+              f"{hms(tiempo_hasta(tl, Tl, p['T_cong']))}")
 
     graficar(p, b, hist, fotos, tl, Tl, t_med)
     if not a.no_mostrar:

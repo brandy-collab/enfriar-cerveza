@@ -32,23 +32,39 @@ def aplicar_preset():
         st.session_state[k] = v
 
 
+APARATOS = {"Frigorífico": 4.0, "Congelador": -18.0}
+
+
+def aplicar_aparato():
+    st.session_state.Tf = APARATOS[st.session_state.aparato]
+
+
 if "H_tot" not in st.session_state:
     st.session_state.preset = list(PRESETS)[0]
     aplicar_preset()
+    st.session_state.aparato = "Frigorífico"
+    aplicar_aparato()
 
 # --------------------------------------------------------------------------
 # Barra lateral
 # --------------------------------------------------------------------------
 sb = st.sidebar
 sb.header("Parámetros")
+sb.radio("¿Dónde se mete?", list(APARATOS), key="aparato", on_change=aplicar_aparato,
+         horizontal=True)
 sb.selectbox("Botella", list(PRESETS), key="preset", on_change=aplicar_preset)
 
 with sb.form("parametros"):
     st.subheader("Condiciones")
     c1, c2 = st.columns(2)
     T0 = c1.number_input("T inicial [°C]", -5.0, 60.0, 25.0, 0.5)
-    Tf = c2.number_input("T frigorífico [°C]", -25.0, 20.0, 4.0, 0.5)
-    Tobj = st.number_input("T objetivo (media de la cerveza) [°C]", -20.0, 30.0, 6.0, 0.5)
+    Tf = c2.number_input("T del aparato [°C]", -30.0, 20.0, key="Tf", step=0.5)
+    Tobj = c1.number_input("T objetivo [°C]", -20.0, 30.0, 6.0, 0.5,
+                           help="Temperatura media de la cerveza que se quiere alcanzar.")
+    Tcong = c2.number_input("T congelación [°C]", -6.0, 0.0, -2.0, 0.1,
+                            help="Punto de congelación de la cerveza: ≈ −2 °C para 4–6 % vol. "
+                                 "Más alcohol o más extracto lo bajan. Solo se usa si el aparato "
+                                 "está por debajo de este valor (congelador).")
     apoyo = st.radio("Apoyo de la botella", ["rejilla", "estante"], horizontal=True,
                      help="Rejilla: el fondo se enfría por convección y radiación. "
                           "Estante: contacto con la balda con un coeficiente equivalente.")
@@ -98,20 +114,25 @@ p.update(
     H_hombro=ss.H_hombro / 100, R_cuello=ss.R_cuello / 100, V_liq=ss.V * 1e-6,
     e_vidrio=e_v / 1000, e_fondo=e_f / 1000,
     k_l=k_l, c_l=c_l, k_v=k_v, emis=emis,
-    T0=T0, T_frigo=Tf, T_obj=Tobj, apoyo=apoyo, h_contacto=h_cont,
+    T0=T0, T_frigo=Tf, T_obj=Tobj, T_cong=Tcong, apoyo=apoyo, h_contacto=h_cont,
     factor_k=factor_k, factor_aire=factor_aire,
     dr=dr / 1000, dz=dz / 1000, dt=float(dt), t_max=t_max_h * 3600.0,
 )
 
 st.title("🍺 ¿Cuánto tarda en enfriarse una cerveza?")
 st.caption("Modelo axisimétrico (r, z) por volúmenes finitos: conducción en cerveza, vidrio y "
-           "cámara de aire; convección natural y radiación en la superficie exterior.")
+           "cámara de aire; convección natural y radiación en la superficie exterior. "
+           "En el congelador calcula también cuándo empieza a congelarse.")
+congelador = Tf < Tcong
 
 errores = []
 if Tobj <= Tf:
     errores.append("La temperatura objetivo debe ser mayor que la del frigorífico.")
 if Tobj >= T0:
     errores.append("La temperatura objetivo debe ser menor que la inicial.")
+if congelador and Tobj <= Tcong:
+    errores.append("En el congelador la temperatura objetivo debe estar por encima del punto "
+                   "de congelación.")
 if p["R_cuello"] >= p["R_cuerpo"]:
     errores.append("El radio del cuello debe ser menor que el del cuerpo.")
 if p["e_vidrio"] >= p["R_cuello"] - 0.002:
@@ -138,17 +159,20 @@ if errores:
 def calcular(params):
     p = dict(params)
     fotos_min = tuple(range(0, int(p["t_max"] / 60) + 1, 5))
-    b, hist, fotos, E = mod.simular(p, fotos_min=fotos_min)
-    tl, Tl = mod.modelo_concentrado(p, b, hist["t"][-1])
+    b, hist, fotos, E, cong = mod.simular(p, fotos_min=fotos_min)
+    if p["T_frigo"] < p["T_cong"]:
+        tl, Tl = mod.modelo_concentrado(p, b, p["t_max"], T_parada=p["T_cong"])
+    else:
+        tl, Tl = mod.modelo_concentrado(p, b, hist["t"][-1])
     geo = dict(rf=b.rf, zf=b.zf, zc=b.zc, rc=b.rc, z_fill=b.z_fill, V_cap=b.V_cap,
                N=b.N, A_lat=b.A_lat_real, A_fondo=b.A_fondo, f_area=b.f_area,
                V_liq=b.V[b.mat == mod.LIQ].sum(), V_aire=b.V[b.mat == mod.AIRE].sum(),
                m_vidrio=b.V[b.mat == mod.VIDRIO].sum() * p["rho_v"])
-    return geo, hist, fotos, E, tl, Tl
+    return geo, hist, fotos, E, cong, tl, Tl
 
 
 with st.spinner("Resolviendo el transitorio…"):
-    geo, hist, fotos, E, tl, Tl = calcular(tuple(sorted(p.items())))
+    geo, hist, fotos, E, cong, tl, Tl = calcular(tuple(sorted(p.items())))
 
 t_med = mod.tiempo_hasta(hist["t"], hist["T_media"], Tobj)
 t_max = mod.tiempo_hasta(hist["t"], hist["T_max"], Tobj)
@@ -157,14 +181,40 @@ t_lum = mod.tiempo_hasta(tl, Tl, Tobj)
 # --------------------------------------------------------------------------
 # Resultados principales
 # --------------------------------------------------------------------------
+t_cong_lum = mod.tiempo_hasta(tl, Tl, Tcong) if congelador else np.nan
+corte = "se congela antes" if congelador and cong else "no se alcanza"
+fmt = lambda s: corte if np.isnan(s) else mod.hms(s)
+
 m1, m2, m3, m4 = st.columns(4)
-m1.metric(f"Media de la cerveza → {Tobj:g} °C", mod.hms(t_med))
-m2.metric("Punto más caliente", mod.hms(t_max))
+m1.metric(f"Media de la cerveza → {Tobj:g} °C", fmt(t_med))
+m2.metric("Punto más caliente", fmt(t_max))
 m3.metric("Modelo concentrado (mezcla perfecta)", mod.hms(t_lum),
           help="Temperatura uniforme en la cerveza: límite rápido si la convección "
                "interna mezclase perfectamente el líquido.")
 m4.metric("Potencia inicial extraída", f"{hist['Q'][1]:.1f} W")
-if np.isnan(t_med):
+if congelador:
+    st.subheader(f"❄️ Inicio de la congelación ({Tcong:g} °C)")
+    c1, c2, c3 = st.columns(3)
+    if cong:
+        c1.metric("Primer punto a T congelación (conducción pura)", mod.hms(cong["t"]),
+                  help="Límite inferior: sin convección interna el líquido junto al vidrio "
+                       "no se mezcla y llega antes al punto de congelación.")
+        c2.metric("Dónde empieza", cong["zona"].capitalize())
+        c2.caption(f"Media de la cerveza en ese momento: {cong['T_media']:.1f} °C")
+    else:
+        c1.metric("Primer punto a T congelación (conducción pura)", "no se alcanza")
+    c3.metric("Toda la cerveza a T congelación (mezcla perfecta)", mod.hms(t_cong_lum),
+              help="Límite superior: modelo concentrado (temperatura uniforme).")
+    st.info(
+        "**Cómo leer estos dos tiempos.** La convección natural interna mezcla la cerveza "
+        "mientras está por encima de 4 °C (el agua fría es más densa y baja). Por debajo de 4 °C "
+        "el agua se dilata al enfriarse, de modo que la más fría sube y se acumula en el cuello, "
+        "que es donde suele aparecer el primer hielo. El inicio real queda entre los dos valores; "
+        "sube `factor_k` para acercarte al caso con mezcla. Además, la cerveza puede subenfriarse "
+        "varios grados sin nuclear hielo, así que el tiempo calculado es el momento en que *puede* "
+        "empezar a congelarse."
+    )
+elif np.isnan(t_med):
     st.warning("No se alcanza la temperatura objetivo en el tiempo simulado. "
                "Aumenta el tiempo máximo en «Numéricos».")
 
@@ -175,6 +225,8 @@ def fig_curvas():
                                  gridspec_kw=dict(height_ratios=[3, 1.2]))
     a1.plot(th, hist["T_media"], lw=2.2, label="Media de la cerveza")
     a1.plot(th, hist["T_max"], lw=1.3, label="Punto más caliente")
+    if congelador:
+        a1.plot(th, hist["T_min"], lw=1.3, color="tab:cyan", label="Punto más frío de la cerveza")
     a1.plot(th, hist["T_centro"], lw=1.3, ls="--", label="Eje, media altura del cuerpo")
     a1.plot(th, hist["T_aire"], lw=1.1, label="Aire de la cámara")
     a1.plot(th, hist["T_sup"], lw=1.1, ls=":", label="Superficie exterior")
@@ -182,6 +234,14 @@ def fig_curvas():
     a1.axhline(Tobj, color="0.5", lw=0.8)
     if not np.isnan(t_med):
         a1.axvline(t_med / 3600, color="0.5", lw=0.8, ls="--")
+    if congelador:
+        a1.axhline(Tcong, color="tab:blue", lw=1.0, ls="--")
+        a1.text(0.99, Tcong, f" congelación {Tcong:g} °C", color="tab:blue", fontsize=8.5,
+                va="bottom", ha="right", transform=a1.get_yaxis_transform())
+        if cong:
+            a1.plot(cong["t"] / 3600, Tcong, "*", ms=13, color="tab:blue")
+        if not np.isnan(t_cong_lum):
+            a1.plot(t_cong_lum / 3600, Tcong, "*", ms=13, color="0.35")
     a1.set_ylabel("T [°C]"); a1.grid(alpha=0.25); a1.legend(frameon=False, fontsize=8.5)
     a2.plot(th, hist["h_conv"], label="convección")
     a2.plot(th, hist["h_rad"], label="radiación")
@@ -202,8 +262,7 @@ def contorno_botella(ax):
     ax.plot([-rfl, rfl], [geo["z_fill"] * 100] * 2, "k--", lw=0.8)
 
 
-def fig_campo(tmin):
-    Tg = fotos[tmin]
+def fig_campo(Tg, titulo, marca=None):
     rf, zf, zc, rc = geo["rf"], geo["zf"], geo["zc"], geo["rc"]
     x = np.concatenate([-rf[::-1], rf[1:]]) * 100
     xc = 0.5 * (x[1:] + x[:-1])
@@ -219,7 +278,12 @@ def fig_campo(tmin):
     j_c = np.argmin(abs(zc - 0.5 * (p["e_fondo"] + p["H_cuerpo"])))
     ax.axhline(zc[j_c] * 100, color="w", lw=0.8, ls=":")
     ax.set_aspect("equal"); ax.set_xlabel("r [cm]"); ax.set_ylabel("z [cm]")
-    ax.set_title(f"t = {tmin} min")
+    ax.set_title(titulo)
+    if congelador:
+        ax.contour(xc, zc * 100, campo, levels=[Tcong], colors="tab:blue", linewidths=1.4)
+    if marca is not None:
+        ax.plot([-marca[0] * 100, marca[0] * 100], [marca[1] * 100] * 2, "*",
+                ms=12, color="yellow", mec="k")
     fig.colorbar(pc, ax=ax, label="T [°C]", shrink=0.8, pad=0.02)
 
     a1 = fig.add_subplot(gs[0, 1])
@@ -243,10 +307,19 @@ with tab1:
     f = fig_curvas(); st.pyplot(f); plt.close(f)
 
 with tab2:
-    tiempos = sorted(fotos)
-    tsel = st.select_slider("Instante [min]", options=tiempos,
-                            value=min(tiempos, key=lambda x: abs(x - 60)))
-    f = fig_campo(tsel); st.pyplot(f); plt.close(f)
+    ver_cong = congelador and cong is not None and st.toggle(
+        "Ver el instante en que empieza la congelación", value=True)
+    if ver_cong:
+        f = fig_campo(cong["campo"], f"t = {cong['t']/60:.0f} min — inicio de congelación",
+                      marca=(cong["r"], cong["z"]))
+        st.caption(f"La línea azul es la isoterma de {Tcong:g} °C y la estrella marca el "
+                   f"primer punto de la cerveza que la alcanza ({cong['zona']}).")
+    else:
+        tiempos = sorted(fotos)
+        tsel = st.select_slider("Instante [min]", options=tiempos,
+                                value=min(tiempos, key=lambda x: abs(x - 60)))
+        f = fig_campo(fotos[tsel], f"t = {tsel} min")
+    st.pyplot(f); plt.close(f)
 
 with tab3:
     c1, c2 = st.columns([1, 1.4])
@@ -289,6 +362,7 @@ with tab4:
         "t [min]": hist["t"][::paso] / 60,
         "T media [°C]": hist["T_media"][::paso],
         "T máx [°C]": hist["T_max"][::paso],
+        "T mín [°C]": hist["T_min"][::paso],
         "T eje [°C]": hist["T_centro"][::paso],
         "T aire cámara [°C]": hist["T_aire"][::paso],
         "T superficie [°C]": hist["T_sup"][::paso],
@@ -320,6 +394,9 @@ with tab5:
 - **Simplificaciones:** la cerveza se trata como agua y el aire del frigorífico está a
   temperatura constante. En el líquido y en la cámara solo hay conducción; `factor_k` y
   `factor_aire` permiten usar conductividades efectivas para la convección interna.
+- **Congelador:** si el aparato está por debajo de la temperatura de congelación, la
+  simulación se detiene cuando el primer punto de la cerveza la alcanza (inicio de la
+  congelación). No se modela el cambio de fase ni el subenfriamiento.
 - **Interpretación:** con `factor_k = 1` sale el límite lento (conducción pura). El modelo
   concentrado da el límite rápido (mezcla perfecta). El tiempo real queda entre los dos.
 """)
