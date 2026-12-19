@@ -279,6 +279,8 @@ TXT = {
 
 LANGS = {"es": "Español", "en": "English"}
 lang = st.session_state.get("lang", "es")
+if lang not in TXT:
+    lang = "es"
 L = TXT[lang]
 
 st.set_page_config(page_title=L["page_title"], page_icon="🍺", layout="wide")
@@ -296,19 +298,28 @@ APARATOS = {"frigo": 4.0, "cong": -18.0}
 
 
 def aplicar_preset():
-    for k, v in PRESETS[st.session_state.preset].items():
+    for k, v in PRESETS.get(st.session_state.get("preset"), PRESETS["t33"]).items():
         st.session_state[k] = v
 
 
 def aplicar_aparato():
-    st.session_state.Tf = APARATOS[st.session_state.aparato]
+    st.session_state.Tf = APARATOS.get(st.session_state.get("aparato"), APARATOS["frigo"])
 
 
-if "H_tot" not in st.session_state:
-    st.session_state.preset = "t33"
+# Saneado del estado de sesión: una sesión abierta con una versión anterior de la app
+# puede conservar valores que ya no son opciones válidas (p. ej. nombres de botella antiguos).
+# Session-state sanitising: a session opened with an older version may hold stale values.
+ss0 = st.session_state
+if ss0.get("lang") not in LANGS:
+    ss0["lang"] = "es"
+if ss0.get("preset") not in PRESETS or "H_tot" not in ss0:
+    ss0["preset"] = "t33"
     aplicar_preset()
-    st.session_state.aparato = "frigo"
+if ss0.get("aparato") not in APARATOS or "Tf" not in ss0:
+    ss0["aparato"] = "frigo"
     aplicar_aparato()
+if ss0.get("apoyo") not in (None, "rejilla", "estante"):
+    ss0["apoyo"] = "rejilla"
 
 # ==========================================================================
 # Barra lateral / Sidebar
